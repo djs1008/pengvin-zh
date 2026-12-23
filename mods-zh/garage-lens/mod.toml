@@ -1,0 +1,7 @@
+name = "Garage Lens"
+version = "0.5.2"
+author = "Garage Lens contributors"
+description = "在手机浏览车库车辆列表时，在手机旁显示实时车辆预览卡片。"
+library = "libgarage_lens.so"
+requires = ["vise"]
+enabled = false

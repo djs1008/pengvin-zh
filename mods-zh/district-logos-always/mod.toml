@@ -1,0 +1,7 @@
+name = "District Logos Always"
+version = "0.1.0"
+author = "Spelo, clemthohere"
+description = "每次进入不同城区时都显示城区标志，而不仅限于首次发现。"
+abi = "1.4"
+library = "libdistrict_logos_always.so"
+enabled = false

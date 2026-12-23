@@ -1,0 +1,6 @@
+name = "PandaMart"
+version = "7"
+author = "Leering"
+description = "在游戏内手机打开 PandaMart 与 Pandakea 商城（按 △ 或打开手机应用），购买载具、房产、车库、游艇、邮轮、海岛、家具、宠物、商铺与私人服务。"
+library = "libpandamart.so"
+enabled = false

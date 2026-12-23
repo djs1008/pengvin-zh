@@ -1,0 +1,6 @@
+name = "Mimi's Police Overhaul"
+version = "0.6.0"
+author = "Mimi"
+description = "超速会被警方拦停、开罚单或追捕；支持高速测速拍照、流动测速点、驾照扣分与吊销、被盗车牌识别、雷达探测器、警用无线电、驾驶记录、统计与 16 项成就，附带指针速度表与交通扫描。按 F6 或 L1 + 方向左打开菜单。"
+library = "libmimi_police.so"
+enabled = false

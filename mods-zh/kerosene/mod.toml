@@ -1,0 +1,6 @@
+name = "Kerosene"
+version = "0.14.2-alpha"
+author = "ACDevkit"
+description = "Kerosene 0.14.2-alpha 原生修改器：无敌、穿墙飞行、服装、武器、载具改装、1400+ 传送点、刷车刷人、时间天气与沙盒工具。按 F4 或 R1 + 方向上打开。"
+library = "libkerosene.so"
+enabled = false

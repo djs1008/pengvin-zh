@@ -1,0 +1,368 @@
+diff --git a/src/gamesub_overlay/capture.py b/src/gamesub_overlay/capture.py
+index 58aa2e3..15482fd 100644
+--- a/src/gamesub_overlay/capture.py
++++ b/src/gamesub_overlay/capture.py
+@@ -6,7 +6,10 @@ clock in microseconds -- the clock the upstream worker uses (time.perf_counter_n
+ """
+ 
+ from dataclasses import dataclass
++import json
+ import queue
++import subprocess
++import sys
+ import threading
+ import time
+ 
+@@ -78,73 +81,165 @@ class _Source:
+         self.stop_recording()
+ 
+ 
+-class LoopbackSource(_Source):
+-    def __init__(self, device: int | None = None):
+-        super().__init__()
+-        import pyaudiowpatch as pyaudio
+-        self._pa = pyaudio.PyAudio()
+-        try:
+-            info = (self._pa.get_default_wasapi_loopback() if device is None
+-                    else self._pa.get_device_info_by_index(device))
+-        except Exception:
+-            self._pa.terminate()
+-            raise
+-        self.name = info['name']
+-        self.index = int(info['index'])
+-        self.rate = int(info['defaultSampleRate'])
+-        self.channels = int(info['maxInputChannels'])
+-        self._frames = self.rate // 100
+-        self._pending = np.zeros((0, self.channels), np.float32)
+-        self._pending_start_us = 0
+-
+-        def callback(data, frames, time_info, status):
+-            now = clock_us()
+-            chunk = np.frombuffer(data, dtype='<f4').reshape(-1, self.channels)
+-            start_us = now - len(chunk) * 1_000_000 // self.rate
+-            if not len(self._pending):
+-                self._pending_start_us = start_us
+-            self._pending = np.concatenate([self._pending, chunk]) if len(self._pending) else chunk.copy()
+-            while len(self._pending) >= self._frames:
+-                head, self._pending = self._pending[:self._frames], self._pending[self._frames:]
+-                self._emit(Block(np.ascontiguousarray(head), self.rate, self._pending_start_us))
+-                self._pending_start_us += self._frames * 1_000_000 // self.rate
+-            return (None, pyaudio.paContinue)
+-
+-        self._stream = self._pa.open(format=pyaudio.paFloat32, channels=self.channels, rate=self.rate,
+-                                     input=True, input_device_index=info['index'],
+-                                     frames_per_buffer=self._frames, stream_callback=callback)
+-        # "Default output device" follows Windows: when the default changes (headset plugged in,
+-        # USB speaker reconnected, streaming software...), the app reopens the new one.
+-        self.follows_default = device is None
+-        self.default_changed = False
+-        if self.follows_default:
+-            import threading
+-            self._watch_stop = threading.Event()
+-            threading.Thread(target=self._watch_default, name='default-device-watch', daemon=True).start()
+-
+-    def _watch_default(self):
+-        import pyaudiowpatch as pyaudio
+-        while not self._watch_stop.wait(3.0):
++if sys.platform == 'win32':
++    class LoopbackSource(_Source):
++        def __init__(self, device: int | None = None):
++            super().__init__()
++            import pyaudiowpatch as pyaudio
++            self._pa = pyaudio.PyAudio()
+             try:
+-                pa = pyaudio.PyAudio()      # a fresh instance sees the current default
+-                try:
+-                    name = pa.get_default_wasapi_loopback()['name']
+-                finally:
+-                    pa.terminate()
++                info = (self._pa.get_default_wasapi_loopback() if device is None
++                        else self._pa.get_device_info_by_index(device))
+             except Exception:
+-                continue
+-            if name != self.name:
+-                self.default_changed = True
+-                return
++                self._pa.terminate()
++                raise
++            self.name = info['name']
++            self.index = int(info['index'])
++            self.rate = int(info['defaultSampleRate'])
++            self.channels = int(info['maxInputChannels'])
++            self._frames = self.rate // 100
++            self._pending = np.zeros((0, self.channels), np.float32)
++            self._pending_start_us = 0
++
++            def callback(data, frames, time_info, status):
++                now = clock_us()
++                chunk = np.frombuffer(data, dtype='<f4').reshape(-1, self.channels)
++                start_us = now - len(chunk) * 1_000_000 // self.rate
++                if not len(self._pending):
++                    self._pending_start_us = start_us
++                self._pending = np.concatenate([self._pending, chunk]) if len(self._pending) else chunk.copy()
++                while len(self._pending) >= self._frames:
++                    head, self._pending = self._pending[:self._frames], self._pending[self._frames:]
++                    self._emit(Block(np.ascontiguousarray(head), self.rate, self._pending_start_us))
++                    self._pending_start_us += self._frames * 1_000_000 // self.rate
++                return (None, pyaudio.paContinue)
+ 
+-    def close(self):
+-        if getattr(self, '_watch_stop', None) is not None:
+-            self._watch_stop.set()
+-        try:
+-            self._stream.stop_stream()
+-            self._stream.close()
+-        finally:
+-            self._pa.terminate()
++            self._stream = self._pa.open(format=pyaudio.paFloat32, channels=self.channels, rate=self.rate,
++                                         input=True, input_device_index=info['index'],
++                                         frames_per_buffer=self._frames, stream_callback=callback)
++            self.follows_default = device is None
++            self.default_changed = False
++            if self.follows_default:
++                self._watch_stop = threading.Event()
++                threading.Thread(target=self._watch_default, name='default-device-watch', daemon=True).start()
++
++        def _watch_default(self):
++            import pyaudiowpatch as pyaudio
++            while not self._watch_stop.wait(3.0):
++                try:
++                    pa = pyaudio.PyAudio()
++                    try:
++                        name = pa.get_default_wasapi_loopback()['name']
++                    finally:
++                        pa.terminate()
++                except Exception:
++                    continue
++                if name != self.name:
++                    self.default_changed = True
++                    return
++
++        def close(self):
++            if getattr(self, '_watch_stop', None) is not None:
++                self._watch_stop.set()
++            try:
++                self._stream.stop_stream()
++                self._stream.close()
++            finally:
++                self._pa.terminate()
++                super().close()
++else:
++    def _pactl_sinks():
++        default_sink = subprocess.check_output(['pactl', 'get-default-sink'], text=True).strip()
++        raw = subprocess.check_output(['pactl', '-f', 'json', 'list', 'sinks'], text=True)
++        sinks = json.loads(raw)
++        result = []
++        for s in sinks:
++            idx = int(s['index'])
++            desc = s.get('description') or s.get('name') or f'Sink {idx}'
++            spec = s.get('sample_specification') or ''
++            rate = 48000
++            for tok in spec.split():
++                if tok.endswith('Hz') and tok[:-2].isdigit():
++                    rate = int(tok[:-2])
++            monitor = s.get('monitor_source') or f"{s['name']}.monitor"
++            result.append((idx, desc, rate, 2, s.get('name') == default_sink, monitor))
++        return result
++
++    class LoopbackSource(_Source):
++        """PipeWire/PulseAudio monitor loopback capture via parec (Linux)."""
++
++        def __init__(self, device: int | None = None):
++            super().__init__()
++            sinks = _pactl_sinks()
++            chosen = None
++            if device is not None:
++                for row in sinks:
++                    if row[0] == device:
++                        chosen = row
++                        break
++            if chosen is None:
++                for row in sinks:
++                    if row[4]:
++                        chosen = row
++                        break
++            if chosen is None and sinks:
++                chosen = sinks[0]
++            if chosen is None:
++                raise RuntimeError('No PipeWire/PulseAudio output sink found')
++            self.index, self.name, self.rate, self.channels, _, self._monitor = chosen
++            self._frames = self.rate // 100
++            self.follows_default = device is None
++            self.default_changed = False
++            self._stop = threading.Event()
++            cmd = [
++                'parec', '--raw', '--format=float32le',
++                f'--rate={self.rate}', f'--channels={self.channels}',
++                '--latency-msec=10', '-d', self._monitor,
++            ]
++            self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
++            self._thread = threading.Thread(target=self._run, name='PipeWireLoopback', daemon=True)
++            self._thread.start()
++            if self.follows_default:
++                threading.Thread(target=self._watch_default, name='default-device-watch', daemon=True).start()
++
++        def _run(self):
++            chunk_bytes = self._frames * self.channels * 4
++            buf = bytearray()
++            stdout = self._proc.stdout
++            while not self._stop.is_set() and stdout is not None:
++                data = stdout.read(chunk_bytes - len(buf))
++                if not data:
++                    break
++                buf.extend(data)
++                if len(buf) >= chunk_bytes:
++                    now = clock_us()
++                    raw = bytes(buf[:chunk_bytes])
++                    del buf[:chunk_bytes]
++                    pcm = np.frombuffer(raw, dtype='<f4').reshape(self._frames, self.channels).copy()
++                    start_us = now - self._frames * 1_000_000 // self.rate
++                    self._emit(Block(np.ascontiguousarray(pcm), self.rate, start_us))
++
++        def _watch_default(self):
++            while not self._stop.wait(3.0):
++                try:
++                    default_sink = subprocess.check_output(['pactl', 'get-default-sink'], text=True).strip()
++                    if f'{default_sink}.monitor' != self._monitor:
++                        self.default_changed = True
++                        return
++                except Exception:
++                    continue
++
++        def close(self):
++            self._stop.set()
++            try:
++                if self._proc.poll() is None:
++                    self._proc.terminate()
++                    self._proc.wait(2)
++            except Exception:
++                try:
++                    self._proc.kill()
++                except Exception:
++                    pass
+             super().close()
+ 
+ 
+@@ -194,6 +289,8 @@ class FileSource(_Source):
+ 
+ 
+ def list_loopback_devices():
++    if sys.platform != 'win32':
++        return [(idx, desc, rate, ch, is_def) for idx, desc, rate, ch, is_def, _ in _pactl_sinks()]
+     import pyaudiowpatch as pyaudio
+     pa = pyaudio.PyAudio()
+     try:
+@@ -206,6 +303,29 @@ def list_loopback_devices():
+ 
+ def probe_devices(seconds: float = 1.5, skip=()):
+     """Listen to every loopback device at once for a moment; return [(index, name, peak)] loudest first."""
++    if sys.platform != 'win32':
++        results = []
++        for idx, desc, rate, ch, _, monitor in _pactl_sinks():
++            if idx in skip:
++                continue
++            proc = None
++            try:
++                proc = subprocess.Popen(
++                    ['parec', '--raw', '--format=float32le', f'--rate={rate}', f'--channels={ch}', '-d', monitor],
++                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
++                )
++                time.sleep(min(seconds, 0.5))
++                proc.terminate()
++                data = proc.stdout.read(rate * ch * 4) if proc.stdout else b''
++                n = (len(data) // 4) * 4
++                peak = float(np.abs(np.frombuffer(data[:n], dtype='<f4')).max()) if n else 0.0
++                results.append((idx, desc, peak))
++            except Exception:
++                pass
++            finally:
++                if proc is not None and proc.poll() is None:
++                    proc.kill()
++        return sorted(results, key=lambda r: -r[2])
+     import pyaudiowpatch as pyaudio
+     pa = pyaudio.PyAudio()
+     streams, peaks = [], {}
+diff --git a/src/gamesub_overlay/config.py b/src/gamesub_overlay/config.py
+index eb3ef46..1b087e1 100644
+--- a/src/gamesub_overlay/config.py
++++ b/src/gamesub_overlay/config.py
+@@ -20,7 +20,10 @@ LIBRARY_RESOURCES = {
+ 
+ 
+ def settings_dir() -> Path:
+-    base = os.environ.get('APPDATA') or str(Path.home())
++    if os.name == 'nt':
++        base = os.environ.get('APPDATA') or str(Path.home())
++    else:
++        base = os.environ.get('XDG_CONFIG_HOME') or str(Path.home() / '.config')
+     return Path(base) / 'GameSubOverlay'
+ 
+ 
+diff --git a/src/gamesub_overlay/hud_patch.py b/src/gamesub_overlay/hud_patch.py
+index 5dc978c..fd32572 100644
+--- a/src/gamesub_overlay/hud_patch.py
++++ b/src/gamesub_overlay/hud_patch.py
+@@ -32,7 +32,10 @@ CONTINUES = ('?', ':', '||', '&&', '+', '.', ')')
+ 
+ 
+ def cache_root() -> Path:
+-    base = os.environ.get('LOCALAPPDATA') or str(Path.home() / 'AppData' / 'Local')
++    if os.name == 'nt':
++        base = os.environ.get('LOCALAPPDATA') or str(Path.home() / 'AppData' / 'Local')
++    else:
++        base = os.environ.get('XDG_CACHE_HOME') or str(Path.home() / '.cache')
+     return Path(base) / 'GameSubOverlay' / 'hud'
+ 
+ 
+diff --git a/src/gamesub_overlay/overlay.py b/src/gamesub_overlay/overlay.py
+index ec0bf92..4dd85d0 100644
+--- a/src/gamesub_overlay/overlay.py
++++ b/src/gamesub_overlay/overlay.py
+@@ -2,9 +2,11 @@
+ 
+ import ctypes
+ import os
+-from ctypes import wintypes
+ import sys
+ 
++if sys.platform == 'win32':
++    from ctypes import wintypes
++
+ from PySide6.QtCore import QRect, QUrl, Qt
+ from PySide6.QtGui import QColor, QGuiApplication
+ from PySide6.QtQuick import QQuickView
+@@ -21,9 +23,16 @@ WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_EX_LAYERED = 0x80, 0x0
+ class HudWindow(QQuickView):
+     def __init__(self, translator=None, style=None):
+         super().__init__()
+-        self.setFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+-                      | Qt.WindowType.Tool | Qt.WindowType.WindowTransparentForInput
+-                      | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.NoDropShadowWindowHint)
++        flags = (Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
++                 | Qt.WindowType.Tool | Qt.WindowType.WindowTransparentForInput
++                 | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.NoDropShadowWindowHint)
++        if sys.platform != 'win32':
++            # On KDE Plasma / KWin Wayland (via XWayland), an active fullscreen game sits in
++            # KWin's ActiveLayer which is ABOVE AboveLayer (WindowStaysOnTopHint). Setting
++            # BypassWindowManagerHint (X11 override_redirect) places the HUD in UnmanagedLayer,
++            # which KWin composites strictly above fullscreen games while remaining click-through.
++            flags |= Qt.WindowType.BypassWindowManagerHint
++        self.setFlags(flags)
+         self.setColor(QColor(0, 0, 0, 0))
+         self.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+         self.setTitle('GameSub Overlay')
+diff --git a/src/gamesub_overlay/paths.py b/src/gamesub_overlay/paths.py
+index 6495efe..ec967ae 100644
+--- a/src/gamesub_overlay/paths.py
++++ b/src/gamesub_overlay/paths.py
+@@ -13,8 +13,8 @@ BACKEND = UPSTREAM / 'gamesub' / 'python'   # contains the `gamesub` package
+ HUD_DIR = UPSTREAM / 'hud'                   # Hud.qml and its components
+ HUD_QML = HUD_DIR / 'Hud.qml'
+ NATIVE = ROOT / 'native-bin'
+-COMPAT_DLL = NATIVE / 'gamesub_compat.dll'
+-STREAM_DLL = NATIVE / 'gs_stream_native.dll'
++COMPAT_DLL = NATIVE / ('gamesub_compat.dll' if sys.platform == 'win32' else 'libgamesub_compat.so')
++STREAM_DLL = NATIVE / ('gs_stream_native.dll' if sys.platform == 'win32' else 'libgs_stream_native.so')
+ 
+ 
+ def background_python() -> tuple[str, dict]:
